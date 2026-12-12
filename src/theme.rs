@@ -150,7 +150,7 @@ pub fn apply_material_theme(ctx: &egui::Context, mode: ThemeMode) -> MaterialPal
     style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(10.0, 10.0);
     style.spacing.button_padding = Vec2::new(16.0, 9.0);
-    style.spacing.slider_width = 210.0;
+    style.spacing.slider_width = 150.0;
     style.text_styles.insert(
         TextStyle::Heading,
         FontId::new(22.0, FontFamily::Proportional),

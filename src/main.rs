@@ -10,6 +10,7 @@ mod stitch;
 mod theme;
 mod types;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, IconData};
@@ -56,8 +57,21 @@ fn load_embedded_window_icon() -> Option<Arc<IconData>> {
     }))
 }
 
+fn parse_doc_capture_arg() -> Option<PathBuf> {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--capture-docs" {
+            if let Some(dir) = args.next() {
+                return Some(PathBuf::from(dir));
+            }
+        }
+    }
+    None
+}
+
 fn main() -> eframe::Result<()> {
     capture::enable_dpi_awareness();
+    let doc_dir = parse_doc_capture_arg();
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_WINDOW_TITLE)
@@ -79,7 +93,7 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             load_korean_fonts(&cc.egui_ctx);
             theme::apply_material_theme(&cc.egui_ctx, theme::ThemeMode::Light);
-            Ok(Box::new(app::ScrollCaptureApp::default()))
+            Ok(Box::new(app::ScrollCaptureApp::new_with_doc_capture(doc_dir)))
         }),
     )
 }

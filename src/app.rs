@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use crate::theme::{
     self, m3_card, m3_chip, m3_launcher_item, m3_nav_item, m3_outlined_button, CaptureIcon,
     MaterialPalette, ThemeMode,
 };
-use crate::types::{CaptureOutcome, CaptureRect, CaptureSettings, StopReason};
+use crate::types::{apply_mosaic, CaptureOutcome, CaptureRect, CaptureSettings, CropRect, StopReason};
 
 enum Screen {
     Home,
@@ -44,6 +45,13 @@ enum WorkerEvent {
     Completed(CaptureOutcome),
 }
 
+struct DocCaptureState {
+    dir: PathBuf,
+    step: u8,
+    wait_frames: u8,
+    waiting_screenshot: bool,
+}
+
 pub struct ScrollCaptureApp {
     screen: Screen,
     home_tab: HomeTab,
@@ -56,6 +64,7 @@ pub struct ScrollCaptureApp {
     theme_mode: ThemeMode,
     palette: MaterialPalette,
     app_icon_tex: Option<TextureHandle>,
+    doc_capture: Option<DocCaptureState>,
 }
 
 impl Default for ScrollCaptureApp {
@@ -74,11 +83,25 @@ impl Default for ScrollCaptureApp {
             theme_mode: mode,
             palette: MaterialPalette::for_mode(mode),
             app_icon_tex: None,
+            doc_capture: None,
         }
     }
 }
 
 impl ScrollCaptureApp {
+    pub fn new_with_doc_capture(doc_dir: Option<PathBuf>) -> Self {
+        let mut app = Self::default();
+        if let Some(dir) = doc_dir {
+            let _ = std::fs::create_dir_all(&dir);
+            app.doc_capture = Some(DocCaptureState {
+                dir,
+                step: 0,
+                wait_frames: 4,
+                waiting_screenshot: false,
+            });
+        }
+        app
+    }
     fn ensure_icon_texture(&mut self, ctx: &egui::Context) {
         if self.app_icon_tex.is_some() {
             return;
@@ -611,6 +634,125 @@ impl ScrollCaptureApp {
                 });
             });
     }
+
+    fn step_doc_capture(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.doc_capture.take() else {
+            return;
+        };
+
+        let captured = ctx.input(|i| {
+            i.events.iter().find_map(|ev| {
+                if let egui::Event::Screenshot { image, .. } = ev {
+                    Some(image.clone())
+                } else {
+                    None
+                }
+            })
+        });
+
+        if state.waiting_screenshot {
+            if let Some(img) = captured {
+                let filename = match state.step {
+                    0 => "screenshot_home_light.png",
+                    1 => "screenshot_home_dark.png",
+                    _ => "screenshot_editor.png",
+                };
+                save_color_image_png(&img, &state.dir.join(filename));
+                state.waiting_screenshot = false;
+                state.wait_frames = 4;
+
+                match state.step {
+                    0 => {
+                        self.theme_mode = ThemeMode::Dark;
+                        self.palette = theme::apply_material_theme(ctx, self.theme_mode);
+                        state.step = 1;
+                    }
+                    1 => {
+                        self.theme_mode = ThemeMode::Light;
+                        self.palette = theme::apply_material_theme(ctx, self.theme_mode);
+                        let demo = build_demo_editor_outcome();
+                        self.screen = Screen::Editor(CropEditor::from_outcome(ctx, demo));
+                        state.step = 2;
+                    }
+                    _ => {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        return;
+                    }
+                }
+            }
+        } else if state.wait_frames > 0 {
+            state.wait_frames -= 1;
+        } else {
+            state.waiting_screenshot = true;
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+
+        ctx.request_repaint();
+        self.doc_capture = Some(state);
+    }
+}
+
+fn save_color_image_png(img: &egui::ColorImage, path: &Path) {
+    let w = img.width() as u32;
+    let h = img.height() as u32;
+    let mut raw = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in &img.pixels {
+        raw.extend_from_slice(&px.to_array());
+    }
+    if let Some(rgba) = image::RgbaImage::from_raw(w, h, raw) {
+        let _ = rgba.save_with_format(path, image::ImageFormat::Png);
+    }
+}
+
+fn build_demo_editor_outcome() -> CaptureOutcome {
+    let (w, h) = (740u32, 360u32);
+    let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba([244, 247, 252, 255]));
+
+    // Outer card & blue header bar
+    fill_rect(&mut img, 30, 20, 710, 340, [255, 255, 255, 255]);
+    fill_rect(&mut img, 30, 20, 710, 72, [26, 115, 232, 255]);
+    fill_rect(&mut img, 54, 38, 230, 54, [255, 255, 255, 230]);
+
+    // Simulated content blocks
+    fill_rect(&mut img, 54, 92, 300, 110, [55, 65, 81, 255]);
+    fill_rect(&mut img, 54, 122, 470, 136, [156, 163, 175, 255]);
+    fill_rect(&mut img, 54, 146, 410, 160, [156, 163, 175, 255]);
+
+    // Sensitive info card to demonstrate mosaic
+    fill_rect(&mut img, 54, 178, 686, 254, [232, 240, 254, 255]);
+    for x in (70..660).step_by(22) {
+        fill_rect(&mut img, x, 194, (x + 14).min(670), 238, [26, 115, 232, 255]);
+    }
+    apply_mosaic(
+        &mut img,
+        CropRect {
+            left: 64,
+            top: 188,
+            right: 676,
+            bottom: 244,
+        },
+        12,
+    );
+
+    // Lower cards
+    fill_rect(&mut img, 54, 272, 240, 322, [211, 227, 253, 255]);
+    fill_rect(&mut img, 258, 272, 464, 322, [230, 244, 234, 255]);
+    fill_rect(&mut img, 482, 272, 686, 322, [254, 243, 199, 255]);
+
+    CaptureOutcome {
+        image: img,
+        frame_count: 4,
+        stopped_reason: StopReason::UserEsc,
+    }
+}
+
+fn fill_rect(img: &mut image::RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32, rgba: [u8; 4]) {
+    let p = image::Rgba(rgba);
+    for y in y0..y1.min(img.height()) {
+        for x in x0..x1.min(img.width()) {
+            img.put_pixel(x, y, p);
+        }
+    }
 }
 
 impl eframe::App for ScrollCaptureApp {
@@ -651,5 +793,7 @@ impl eframe::App for ScrollCaptureApp {
                 }
             }
         }
+
+        self.step_doc_capture(ctx);
     }
 }
