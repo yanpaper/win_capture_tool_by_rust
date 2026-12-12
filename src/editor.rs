@@ -199,7 +199,7 @@ impl CropEditor {
     }
 
     fn save_to_disk(&mut self) {
-        let default_name = format!("scroll_capture_{}.png", Local::now().format("%Y%m%d_%H%M%S"));
+        let default_name = format!("capture_{}.png", Local::now().format("%Y%m%d_%H%M%S"));
         let Some(path) = FileDialog::new()
             .set_file_name(&default_name)
             .add_filter("PNG 이미지", &["png"])

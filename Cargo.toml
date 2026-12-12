@@ -1,8 +1,8 @@
 [package]
-name = "win-scroll-capture"
+name = "win-capture-tool"
 version = "0.1.0"
 edition = "2021"
-description = "Windows universal scroll capture tool with ESC stop, width/region selection, and post-capture cropping"
+description = "Windows capture tool supporting fullscreen, window, region, and scroll capture with post-capture crop and mosaic"
 
 [dependencies]
 eframe = "0.31"

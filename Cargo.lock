@@ -3644,7 +3644,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "win-scroll-capture"
+name = "win-capture-tool"
 version = "0.1.0"
 dependencies = [
  "chrono",

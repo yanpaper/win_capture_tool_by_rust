@@ -1,4 +1,4 @@
-# Win Scroll Capture (Rust)
+# Win Capture Tool (Rust)
 
 Windows에서 전체화면·윈도우·영역 지정·스크롤 캡처를 한 화면에서 선택해 캡처하고, 캡처 후 크롭과 모자이크까지 처리할 수 있는 단독 실행 데스크톱 유틸리티입니다.
 
@@ -17,4 +17,4 @@ cargo test
 cargo build --release
 ```
 
-빌드된 단독 실행 파일: `target\release\win-scroll-capture.exe`
+빌드된 단독 실행 파일: `target\release\win-capture-tool.exe`

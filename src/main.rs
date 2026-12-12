@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, IconData};
 
-pub const APP_WINDOW_TITLE: &str = "Win Scroll Capture - 스크롤 캡처";
+pub const APP_WINDOW_TITLE: &str = "Win Capture Tool";
 
 fn load_korean_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -74,7 +74,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Win Scroll Capture",
+        "Win Capture Tool",
         options,
         Box::new(|cc| {
             load_korean_fonts(&cc.egui_ctx);

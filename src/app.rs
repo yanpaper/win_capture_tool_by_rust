@@ -317,7 +317,7 @@ impl ScrollCaptureApp {
                     }
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new("Scroll Capture")
+                            RichText::new("Win Capture Tool")
                                 .size(15.5)
                                 .strong()
                                 .color(p.on_surface),
