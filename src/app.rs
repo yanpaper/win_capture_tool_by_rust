@@ -30,7 +30,8 @@ enum HomeTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CaptureMode {
-    Fullscreen,
+    FullscreenCurrentMonitor,
+    FullscreenAllMonitors,
     Window,
     Region,
     ScrollSelect,
@@ -136,7 +137,8 @@ impl ScrollCaptureApp {
 
         self.busy = true;
         self.status_line = match mode {
-            CaptureMode::Fullscreen => "전체화면 캡처 중...".to_string(),
+            CaptureMode::FullscreenCurrentMonitor => "현재 모니터 전체화면 캡처 중...".to_string(),
+            CaptureMode::FullscreenAllMonitors => "모든 모니터 전체화면 캡처 중...".to_string(),
             CaptureMode::Window => "캡처할 창을 선택해 주세요 (ESC: 취소)...".to_string(),
             CaptureMode::Region => "캡처할 영역을 드래그해 주세요 (ESC: 취소)...".to_string(),
             CaptureMode::ScrollSelect => "스크롤 영역 선택 오버레이를 여는 중...".to_string(),
@@ -150,6 +152,7 @@ impl ScrollCaptureApp {
         let preset_region = self.region;
         let ctx_clone = ctx.clone();
         let main_hwnd = capture::find_app_window(crate::APP_WINDOW_TITLE);
+        let current_mon_rect = capture::current_monitor_rect(main_hwnd);
         let (tx, rx) = mpsc::channel::<WorkerEvent>();
         self.worker_rx = Some(rx);
 
@@ -165,15 +168,20 @@ impl ScrollCaptureApp {
             thread::sleep(Duration::from_millis(220));
 
             let event = match mode {
-                CaptureMode::Fullscreen => {
-                    let virt = capture::virtual_screen_rect();
-                    match capture::capture_rect(virt) {
+                CaptureMode::FullscreenCurrentMonitor | CaptureMode::FullscreenAllMonitors => {
+                    let (target_rect, label) = if mode == CaptureMode::FullscreenCurrentMonitor {
+                        (current_mon_rect, "전체화면 캡처 완료 (현재 모니터)")
+                    } else {
+                        (
+                            capture::virtual_screen_rect(),
+                            "전체화면 캡처 완료 (모든 모니터)",
+                        )
+                    };
+                    match capture::capture_rect(target_rect) {
                         Ok(image) => WorkerEvent::Completed(CaptureOutcome {
                             image,
                             frame_count: 1,
-                            stopped_reason: StopReason::SingleCapture(
-                                "전체화면 캡처 완료".to_string(),
-                            ),
+                            stopped_reason: StopReason::SingleCapture(label.to_string()),
                         }),
                         Err(err) => WorkerEvent::Completed(CaptureOutcome {
                             image: image::RgbaImage::new(1, 1),
@@ -393,7 +401,37 @@ impl ScrollCaptureApp {
                 );
                 ui.add_space(8.0);
 
-                if m3_launcher_item(
+                let monitors = capture::monitor_count();
+                if monitors > 1 {
+                    if m3_launcher_item(
+                        ui,
+                        &p,
+                        CaptureIcon::Fullscreen,
+                        "전체화면 캡처 (현재 모니터)",
+                        "현재 앱이 위치한 모니터의 전체 화면만 캡처하여 편집기로 엽니다.",
+                        !self.busy,
+                    )
+                    .clicked()
+                    {
+                        self.start_capture_flow(ctx, CaptureMode::FullscreenCurrentMonitor);
+                    }
+                    ui.add_space(8.0);
+
+                    if m3_launcher_item(
+                        ui,
+                        &p,
+                        CaptureIcon::Fullscreen,
+                        "전체화면 캡처 (모든 모니터)",
+                        &format!(
+                            "연결된 모든 모니터({monitors}대)의 전체 화면을 한 번에 캡처합니다."
+                        ),
+                        !self.busy,
+                    )
+                    .clicked()
+                    {
+                        self.start_capture_flow(ctx, CaptureMode::FullscreenAllMonitors);
+                    }
+                } else if m3_launcher_item(
                     ui,
                     &p,
                     CaptureIcon::Fullscreen,
@@ -403,7 +441,7 @@ impl ScrollCaptureApp {
                 )
                 .clicked()
                 {
-                    self.start_capture_flow(ctx, CaptureMode::Fullscreen);
+                    self.start_capture_flow(ctx, CaptureMode::FullscreenCurrentMonitor);
                 }
                 ui.add_space(8.0);
 

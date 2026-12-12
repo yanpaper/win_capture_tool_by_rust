@@ -10,8 +10,9 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    InvalidateRect, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
-    DIB_RGB_COLORS, SRCCOPY,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -21,12 +22,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEINPUT, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetAncestor, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, SetCursorPos,
+    EnumWindows, FindWindowW, GetAncestor, GetCursorPos, GetSystemMetrics, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, SetCursorPos,
     SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
-    HWND_NOTOPMOST, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    WHEEL_DELTA, WS_EX_TOOLWINDOW,
+    HWND_NOTOPMOST, HWND_TOPMOST, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, WHEEL_DELTA, WS_EX_TOOLWINDOW,
 };
 
 use crate::stitch::{StitchStep, Stitcher};
@@ -89,6 +90,43 @@ pub fn restore_and_focus_window(hwnd_raw: usize) {
             InvalidateRect(hwnd, null_mut(), 0);
         }
     }
+}
+
+/// Returns the number of display monitors currently attached to the desktop.
+pub fn monitor_count() -> usize {
+    unsafe { GetSystemMetrics(SM_CMONITORS).max(1) as usize }
+}
+
+/// Returns the bounding rectangle of the monitor hosting `hwnd_raw` (or cursor fallback).
+pub fn current_monitor_rect(hwnd_raw: usize) -> CaptureRect {
+    unsafe {
+        let hmon = if hwnd_raw != 0 {
+            MonitorFromWindow(hwnd_raw as HWND, MONITOR_DEFAULTTONEAREST)
+        } else {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        };
+
+        if !hmon.is_null() {
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut info) != 0 {
+                let r = info.rcMonitor;
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
+                if w > 0 && h > 0 {
+                    return CaptureRect {
+                        x: r.left,
+                        y: r.top,
+                        width: w as u32,
+                        height: h as u32,
+                    };
+                }
+            }
+        }
+    }
+    virtual_screen_rect()
 }
 
 /// Returns the bounding rectangle of the entire Windows virtual screen.
