@@ -422,9 +422,7 @@ impl ScrollCaptureApp {
                         &p,
                         CaptureIcon::Fullscreen,
                         "전체화면 캡처 (모든 모니터)",
-                        &format!(
-                            "연결된 모든 모니터({monitors}대)의 전체 화면을 한 번에 캡처합니다."
-                        ),
+                        "연결된 모든 모니터의 전체 화면을 한 번에 캡처합니다.",
                         !self.busy,
                     )
                     .clicked()
