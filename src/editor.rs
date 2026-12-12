@@ -10,9 +10,16 @@ use crate::clipboard;
 use crate::theme::{
     m3_card, m3_chip, m3_filled_button, m3_outlined_button, m3_tonal_button, MaterialPalette,
 };
-use crate::types::{CaptureOutcome, CropRect};
+use crate::types::{apply_mosaic, CaptureOutcome, CropRect};
 
 const MAX_TILE_HEIGHT: u32 = 2048;
+const MAX_UNDO_STEPS: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorTool {
+    Crop,
+    Mosaic,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragMode {
@@ -36,6 +43,11 @@ pub struct CropEditor {
     tiles: Vec<(u32, TextureHandle)>,
     zoom: f32,
     fit_width: bool,
+    tool: EditorTool,
+    mosaic_block_size: u32,
+    mosaic_drag_start: Option<Pos2>,
+    mosaic_drag_curr: Option<Pos2>,
+    undo_stack: Vec<RgbaImage>,
     drag_mode: DragMode,
     drag_start_pos: Pos2,
     drag_start_crop: CropRect,
@@ -59,6 +71,11 @@ impl CropEditor {
             tiles: Vec::new(),
             zoom: 1.0,
             fit_width: true,
+            tool: EditorTool::Crop,
+            mosaic_block_size: 14,
+            mosaic_drag_start: None,
+            mosaic_drag_curr: None,
+            undo_stack: Vec::new(),
             drag_mode: DragMode::None,
             drag_start_pos: Pos2::ZERO,
             drag_start_crop: crop,
@@ -73,6 +90,61 @@ impl CropEditor {
         };
         editor.rebuild_tiles(ctx);
         editor
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.working.clone());
+    }
+
+    fn undo(&mut self, ctx: &egui::Context) {
+        let Some(prev) = self.undo_stack.pop() else {
+            return;
+        };
+        let prev_dims = prev.dimensions();
+        let cur_dims = self.working.dimensions();
+        self.working = prev;
+        if prev_dims != cur_dims {
+            self.crop = CropRect::full(prev_dims.0, prev_dims.1);
+        } else {
+            self.crop.clamp(prev_dims.0, prev_dims.1);
+        }
+        self.rebuild_tiles(ctx);
+        self.status_msg = format!(
+            "이전 작업으로 되돌렸습니다 (남은 실행 취소: {}회).",
+            self.undo_stack.len()
+        );
+    }
+
+    fn rebuild_tiles_in_range(&mut self, ctx: &egui::Context, y_start: u32, y_end: u32) {
+        let (w, h) = self.working.dimensions();
+        if w == 0 || h == 0 || self.tiles.is_empty() {
+            self.rebuild_tiles(ctx);
+            return;
+        }
+
+        let raw = self.working.as_raw();
+        let stride = (w as usize) * 4;
+        let mut tile_top = 0u32;
+
+        for (idx, (tile_h, tex)) in self.tiles.iter_mut().enumerate() {
+            let tile_bottom = tile_top + *tile_h;
+            if y_end > tile_top && y_start < tile_bottom {
+                let byte_start = (tile_top as usize) * stride;
+                let byte_len = (*tile_h as usize) * stride;
+                let slice = &raw[byte_start..byte_start + byte_len];
+                let color_img =
+                    ColorImage::from_rgba_unmultiplied([w as usize, *tile_h as usize], slice);
+                *tex = ctx.load_texture(
+                    format!("capture_tile_{idx}_{w}x{tile_h}"),
+                    color_img,
+                    TextureOptions::LINEAR,
+                );
+            }
+            tile_top = tile_bottom;
+        }
     }
 
     fn rebuild_tiles(&mut self, ctx: &egui::Context) {
@@ -108,6 +180,7 @@ impl CropEditor {
     fn apply_crop(&mut self, ctx: &egui::Context) {
         let (w, h) = self.working.dimensions();
         self.crop.clamp(w, h);
+        self.push_undo();
         let cropped = self.crop.apply_to(&self.working);
         let (cw, ch) = cropped.dimensions();
         self.working = cropped;
@@ -117,6 +190,7 @@ impl CropEditor {
     }
 
     fn restore_original(&mut self, ctx: &egui::Context) {
+        self.push_undo();
         self.working = self.original.clone();
         let (w, h) = self.working.dimensions();
         self.crop = CropRect::full(w, h);
@@ -183,6 +257,13 @@ impl CropEditor {
         let (img_w, img_h) = self.working.dimensions();
         self.crop.clamp(img_w, img_h);
 
+        // Ctrl+Z shortcut for Undo
+        if !self.undo_stack.is_empty()
+            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z))
+        {
+            self.undo(ctx);
+        }
+
         // Material Design 3 top toolbar card
         m3_card(ui, palette, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -197,20 +278,56 @@ impl CropEditor {
                     &format!("{}×{} px ({}프레임)", img_w, img_h, self.frame_count),
                 );
 
-                ui.add_space(4.0);
+                ui.separator();
 
-                if m3_tonal_button(ui, palette, "크롭 적용", Vec2::new(100.0, 34.0), true).clicked()
-                {
-                    self.apply_crop(ctx);
+                // Tool selector pills: Crop vs Mosaic
+                let crop_active = self.tool == EditorTool::Crop;
+                let mosaic_active = self.tool == EditorTool::Mosaic;
+                if crop_active {
+                    let _ = m3_filled_button(ui, palette, "크롭 모드", Vec2::new(96.0, 34.0), true);
+                } else if m3_outlined_button(ui, palette, "크롭 모드").clicked() {
+                    self.tool = EditorTool::Crop;
+                    self.mosaic_drag_start = None;
+                    self.mosaic_drag_curr = None;
                 }
-                if m3_outlined_button(ui, palette, "전체 선택").clicked() {
-                    self.crop = CropRect::full(img_w, img_h);
+
+                if mosaic_active {
+                    let _ =
+                        m3_filled_button(ui, palette, "모자이크 모드", Vec2::new(112.0, 34.0), true);
+                } else if m3_outlined_button(ui, palette, "모자이크 모드").clicked() {
+                    self.tool = EditorTool::Mosaic;
+                    self.drag_mode = DragMode::None;
                 }
+
+                ui.separator();
+
+                if self.tool == EditorTool::Crop {
+                    if m3_tonal_button(ui, palette, "크롭 적용", Vec2::new(96.0, 34.0), true)
+                        .clicked()
+                    {
+                        self.apply_crop(ctx);
+                    }
+                    if m3_outlined_button(ui, palette, "전체 선택").clicked() {
+                        self.crop = CropRect::full(img_w, img_h);
+                    }
+                }
+
+                let undo_label = if self.undo_stack.is_empty() {
+                    "실행 취소".to_string()
+                } else {
+                    format!("실행 취소 ({})", self.undo_stack.len())
+                };
+                ui.add_enabled_ui(!self.undo_stack.is_empty(), |ui| {
+                    if m3_outlined_button(ui, palette, &undo_label).clicked() {
+                        self.undo(ctx);
+                    }
+                });
+
                 if m3_outlined_button(ui, palette, "원본 복원").clicked() {
                     self.restore_original(ctx);
                 }
 
-                ui.add_space(4.0);
+                ui.separator();
 
                 if m3_tonal_button(ui, palette, "클립보드 복사", Vec2::new(118.0, 34.0), true)
                     .clicked()
@@ -233,48 +350,73 @@ impl CropEditor {
             ui.add_space(8.0);
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new("크롭 영역")
-                        .strong()
-                        .color(palette.on_surface_variant),
-                );
-                let mut left = self.crop.left;
-                let mut top = self.crop.top;
-                let mut cw = self.crop.width();
-                let mut ch = self.crop.height();
+                match self.tool {
+                    EditorTool::Crop => {
+                        ui.label(
+                            egui::RichText::new("크롭 영역")
+                                .strong()
+                                .color(palette.on_surface_variant),
+                        );
+                        let mut left = self.crop.left;
+                        let mut top = self.crop.top;
+                        let mut cw = self.crop.width();
+                        let mut ch = self.crop.height();
 
-                ui.label("X");
-                if ui
-                    .add(egui::DragValue::new(&mut left).range(0..=img_w.saturating_sub(1)))
-                    .changed()
-                {
-                    self.crop.left = left.min(img_w.saturating_sub(1));
-                    self.crop.right = (self.crop.left + cw).min(img_w);
-                }
+                        ui.label("X");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut left)
+                                    .range(0..=img_w.saturating_sub(1)),
+                            )
+                            .changed()
+                        {
+                            self.crop.left = left.min(img_w.saturating_sub(1));
+                            self.crop.right = (self.crop.left + cw).min(img_w);
+                        }
 
-                ui.label("Y");
-                if ui
-                    .add(egui::DragValue::new(&mut top).range(0..=img_h.saturating_sub(1)))
-                    .changed()
-                {
-                    self.crop.top = top.min(img_h.saturating_sub(1));
-                    self.crop.bottom = (self.crop.top + ch).min(img_h);
-                }
+                        ui.label("Y");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut top).range(0..=img_h.saturating_sub(1)),
+                            )
+                            .changed()
+                        {
+                            self.crop.top = top.min(img_h.saturating_sub(1));
+                            self.crop.bottom = (self.crop.top + ch).min(img_h);
+                        }
 
-                ui.label("가로");
-                if ui
-                    .add(egui::DragValue::new(&mut cw).range(1..=img_w.max(1)))
-                    .changed()
-                {
-                    self.crop.right = (self.crop.left + cw).min(img_w);
-                }
+                        ui.label("가로");
+                        if ui
+                            .add(egui::DragValue::new(&mut cw).range(1..=img_w.max(1)))
+                            .changed()
+                        {
+                            self.crop.right = (self.crop.left + cw).min(img_w);
+                        }
 
-                ui.label("세로");
-                if ui
-                    .add(egui::DragValue::new(&mut ch).range(1..=img_h.max(1)))
-                    .changed()
-                {
-                    self.crop.bottom = (self.crop.top + ch).min(img_h);
+                        ui.label("세로");
+                        if ui
+                            .add(egui::DragValue::new(&mut ch).range(1..=img_h.max(1)))
+                            .changed()
+                        {
+                            self.crop.bottom = (self.crop.top + ch).min(img_h);
+                        }
+                    }
+                    EditorTool::Mosaic => {
+                        ui.label(
+                            egui::RichText::new("모자이크 블록 크기")
+                                .strong()
+                                .color(palette.on_surface_variant),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.mosaic_block_size, 4..=48).text("px"),
+                        );
+                        m3_chip(
+                            ui,
+                            palette.info_bg,
+                            palette.info_fg,
+                            "가릴 영역을 마우스로 드래그하세요 (Ctrl+Z: 실행 취소)",
+                        );
+                    }
                 }
 
                 ui.separator();
@@ -297,7 +439,7 @@ impl CropEditor {
 
         ui.add_space(6.0);
 
-        // Scrollable tiled image canvas with interactive 8-handle crop overlay
+        // Scrollable tiled image canvas
         let avail_w = (ui.available_width() - 20.0).max(100.0);
         if self.fit_width && img_w > 0 {
             self.zoom = (avail_w / img_w as f32).clamp(0.05, 1.5);
@@ -343,100 +485,190 @@ impl CropEditor {
                     ),
                 );
 
-                // Darken outside regions (top, bottom, left, right strips)
-                let mask_color = Color32::from_black_alpha(150);
-                if crop_screen.min.y > canvas_rect.min.y {
-                    painter.rect_filled(
-                        Rect::from_min_max(
-                            canvas_rect.min,
-                            Pos2::new(canvas_rect.max.x, crop_screen.min.y),
-                        ),
-                        CornerRadius::ZERO,
-                        mask_color,
-                    );
-                }
-                if crop_screen.max.y < canvas_rect.max.y {
-                    painter.rect_filled(
-                        Rect::from_min_max(
-                            Pos2::new(canvas_rect.min.x, crop_screen.max.y),
-                            canvas_rect.max,
-                        ),
-                        CornerRadius::ZERO,
-                        mask_color,
-                    );
-                }
-                if crop_screen.min.x > canvas_rect.min.x {
-                    painter.rect_filled(
-                        Rect::from_min_max(
-                            Pos2::new(canvas_rect.min.x, crop_screen.min.y),
-                            Pos2::new(crop_screen.min.x, crop_screen.max.y),
-                        ),
-                        CornerRadius::ZERO,
-                        mask_color,
-                    );
-                }
-                if crop_screen.max.x < canvas_rect.max.x {
-                    painter.rect_filled(
-                        Rect::from_min_max(
-                            Pos2::new(crop_screen.max.x, crop_screen.min.y),
-                            Pos2::new(canvas_rect.max.x, crop_screen.max.y),
-                        ),
-                        CornerRadius::ZERO,
-                        mask_color,
-                    );
-                }
+                match self.tool {
+                    EditorTool::Crop => {
+                        // Darken outside regions (top, bottom, left, right strips)
+                        let mask_color = Color32::from_black_alpha(150);
+                        if crop_screen.min.y > canvas_rect.min.y {
+                            painter.rect_filled(
+                                Rect::from_min_max(
+                                    canvas_rect.min,
+                                    Pos2::new(canvas_rect.max.x, crop_screen.min.y),
+                                ),
+                                CornerRadius::ZERO,
+                                mask_color,
+                            );
+                        }
+                        if crop_screen.max.y < canvas_rect.max.y {
+                            painter.rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(canvas_rect.min.x, crop_screen.max.y),
+                                    canvas_rect.max,
+                                ),
+                                CornerRadius::ZERO,
+                                mask_color,
+                            );
+                        }
+                        if crop_screen.min.x > canvas_rect.min.x {
+                            painter.rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(canvas_rect.min.x, crop_screen.min.y),
+                                    Pos2::new(crop_screen.min.x, crop_screen.max.y),
+                                ),
+                                CornerRadius::ZERO,
+                                mask_color,
+                            );
+                        }
+                        if crop_screen.max.x < canvas_rect.max.x {
+                            painter.rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(crop_screen.max.x, crop_screen.min.y),
+                                    Pos2::new(canvas_rect.max.x, crop_screen.max.y),
+                                ),
+                                CornerRadius::ZERO,
+                                mask_color,
+                            );
+                        }
 
-                // Crop border and 8 resize handles
-                let border_color = palette.primary;
-                painter.rect_stroke(
-                    crop_screen,
-                    CornerRadius::ZERO,
-                    Stroke::new(2.0_f32, border_color),
-                    StrokeKind::Inside,
-                );
+                        // Crop border and 8 resize handles
+                        painter.rect_stroke(
+                            crop_screen,
+                            CornerRadius::ZERO,
+                            Stroke::new(2.0_f32, palette.primary),
+                            StrokeKind::Inside,
+                        );
 
-                for (_, handle_pos) in handle_points(crop_screen) {
-                    let hrect = Rect::from_center_size(handle_pos, Vec2::splat(11.0));
-                    painter.rect_filled(hrect, CornerRadius::same(3), Color32::WHITE);
-                    painter.rect_stroke(
-                        hrect,
-                        CornerRadius::same(3),
-                        Stroke::new(1.5_f32, palette.primary),
-                        StrokeKind::Outside,
-                    );
-                }
+                        for (_, handle_pos) in handle_points(crop_screen) {
+                            let hrect = Rect::from_center_size(handle_pos, Vec2::splat(11.0));
+                            painter.rect_filled(hrect, CornerRadius::same(3), Color32::WHITE);
+                            painter.rect_stroke(
+                                hrect,
+                                CornerRadius::same(3),
+                                Stroke::new(1.5_f32, palette.primary),
+                                StrokeKind::Outside,
+                            );
+                        }
 
-                // Pointer interaction for crop handles / moving crop rect
-                if let Some(hover_pos) = response.hover_pos() {
-                    let hovered_mode = if self.drag_mode != DragMode::None {
-                        self.drag_mode
-                    } else {
-                        hit_test_crop(hover_pos, crop_screen)
-                    };
-                    if let Some(icon) = cursor_for_mode(hovered_mode) {
-                        ui.ctx().set_cursor_icon(icon);
+                        // Pointer interaction for crop handles / moving crop rect
+                        if let Some(hover_pos) = response.hover_pos() {
+                            let hovered_mode = if self.drag_mode != DragMode::None {
+                                self.drag_mode
+                            } else {
+                                hit_test_crop(hover_pos, crop_screen)
+                            };
+                            if let Some(icon) = cursor_for_mode(hovered_mode) {
+                                ui.ctx().set_cursor_icon(icon);
+                            }
+                        }
+
+                        if response.drag_started() {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                let mode = hit_test_crop(pos, crop_screen);
+                                self.drag_mode = mode;
+                                self.drag_start_pos = pos;
+                                self.drag_start_crop = self.crop;
+                            }
+                        }
+
+                        if response.dragged() && self.drag_mode != DragMode::None {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                let dx = ((pos.x - self.drag_start_pos.x) / scale).round() as i32;
+                                let dy = ((pos.y - self.drag_start_pos.y) / scale).round() as i32;
+                                self.apply_drag(dx, dy, img_w, img_h);
+                            }
+                        }
+
+                        if response.drag_stopped() {
+                            self.drag_mode = DragMode::None;
+                        }
                     }
-                }
+                    EditorTool::Mosaic => {
+                        if self.crop != CropRect::full(img_w, img_h) {
+                            painter.rect_stroke(
+                                crop_screen,
+                                CornerRadius::ZERO,
+                                Stroke::new(1.0_f32, Color32::from_white_alpha(130)),
+                                StrokeKind::Inside,
+                            );
+                        }
 
-                if response.drag_started() {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        let mode = hit_test_crop(pos, crop_screen);
-                        self.drag_mode = mode;
-                        self.drag_start_pos = pos;
-                        self.drag_start_crop = self.crop;
+                        if response.hovered() || self.mosaic_drag_start.is_some() {
+                            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                        }
+
+                        if response.drag_started() {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                self.mosaic_drag_start = Some(pos);
+                                self.mosaic_drag_curr = Some(pos);
+                            }
+                        }
+
+                        if response.dragged() && self.mosaic_drag_start.is_some() {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                self.mosaic_drag_curr = Some(pos);
+                            }
+                        }
+
+                        if let (Some(p0), Some(p1)) =
+                            (self.mosaic_drag_start, self.mosaic_drag_curr)
+                        {
+                            let preview_rect = Rect::from_two_pos(p0, p1).intersect(canvas_rect);
+                            painter.rect_filled(
+                                preview_rect,
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(255, 179, 0, 70),
+                            );
+                            painter.rect_stroke(
+                                preview_rect,
+                                CornerRadius::ZERO,
+                                Stroke::new(2.0_f32, Color32::from_rgb(255, 179, 0)),
+                                StrokeKind::Inside,
+                            );
+                        }
+
+                        if response.drag_stopped() {
+                            if let (Some(p0), Some(p1)) =
+                                (self.mosaic_drag_start.take(), self.mosaic_drag_curr.take())
+                            {
+                                let screen_sel = Rect::from_two_pos(p0, p1).intersect(canvas_rect);
+                                let left = ((screen_sel.min.x - canvas_rect.min.x) / scale)
+                                    .floor()
+                                    .max(0.0) as u32;
+                                let top = ((screen_sel.min.y - canvas_rect.min.y) / scale)
+                                    .floor()
+                                    .max(0.0) as u32;
+                                let right = ((screen_sel.max.x - canvas_rect.min.x) / scale)
+                                    .ceil()
+                                    .max(0.0) as u32;
+                                let bottom = ((screen_sel.max.y - canvas_rect.min.y) / scale)
+                                    .ceil()
+                                    .max(0.0) as u32;
+
+                                if right > left + 1 && bottom > top + 1 {
+                                    let mut region = CropRect {
+                                        left,
+                                        top,
+                                        right,
+                                        bottom,
+                                    };
+                                    region.clamp(img_w, img_h);
+                                    self.push_undo();
+                                    apply_mosaic(
+                                        &mut self.working,
+                                        region,
+                                        self.mosaic_block_size,
+                                    );
+                                    self.rebuild_tiles_in_range(ctx, region.top, region.bottom);
+                                    self.status_msg = format!(
+                                        "모자이크 적용 완료 ({}×{} px, 블록 {}px) · Ctrl+Z로 취소 가능",
+                                        region.width(),
+                                        region.height(),
+                                        self.mosaic_block_size
+                                    );
+                                }
+                            }
+                        }
                     }
-                }
-
-                if response.dragged() && self.drag_mode != DragMode::None {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        let dx = ((pos.x - self.drag_start_pos.x) / scale).round() as i32;
-                        let dy = ((pos.y - self.drag_start_pos.y) / scale).round() as i32;
-                        self.apply_drag(dx, dy, img_w, img_h);
-                    }
-                }
-
-                if response.drag_stopped() {
-                    self.drag_mode = DragMode::None;
                 }
             });
 

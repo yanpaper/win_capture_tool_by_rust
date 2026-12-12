@@ -1,4 +1,4 @@
-use image::{imageops, RgbaImage};
+use image::{imageops, Rgba, RgbaImage};
 
 /// Screen capture rectangle in physical screen coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +88,59 @@ impl CropRect {
     }
 }
 
+/// Applies block-averaged pixelation (mosaic) only within `region` on `img`.
+pub fn apply_mosaic(img: &mut RgbaImage, mut region: CropRect, block_size: u32) {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return;
+    }
+
+    region.clamp(w, h);
+    let bs = block_size.max(2);
+
+    let mut by = region.top;
+    while by < region.bottom {
+        let by_end = (by + bs).min(region.bottom);
+        let mut bx = region.left;
+        while bx < region.right {
+            let bx_end = (bx + bs).min(region.right);
+            let mut sum_r: u64 = 0;
+            let mut sum_g: u64 = 0;
+            let mut sum_b: u64 = 0;
+            let mut sum_a: u64 = 0;
+            let mut count: u64 = 0;
+
+            for y in by..by_end {
+                for x in bx..bx_end {
+                    let p = img.get_pixel(x, y).0;
+                    sum_r += p[0] as u64;
+                    sum_g += p[1] as u64;
+                    sum_b += p[2] as u64;
+                    sum_a += p[3] as u64;
+                    count += 1;
+                }
+            }
+
+            if count > 0 {
+                let avg = Rgba([
+                    (sum_r / count) as u8,
+                    (sum_g / count) as u8,
+                    (sum_b / count) as u8,
+                    (sum_a / count) as u8,
+                ]);
+                for y in by..by_end {
+                    for x in bx..bx_end {
+                        img.put_pixel(x, y, avg);
+                    }
+                }
+            }
+
+            bx += bs;
+        }
+        by += bs;
+    }
+}
+
 /// User-configurable scrolling capture parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureSettings {
@@ -170,5 +223,42 @@ mod tests {
         assert_eq!(cropped.dimensions(), (90, 60));
         assert_eq!(*cropped.get_pixel(0, 0), Rgba([10, 20, 200, 255]));
         assert_eq!(*cropped.get_pixel(89, 59), Rgba([99, 79, 200, 255]));
+    }
+
+    #[test]
+    fn mosaic_pixelates_only_selected_region() {
+        let mut img = RgbaImage::new(20, 20);
+        for y in 0..20 {
+            for x in 0..20 {
+                // High-contrast checkerboard inside and outside
+                let v = if (x + y) % 2 == 0 { 200 } else { 40 };
+                img.put_pixel(x, y, Rgba([v, v, v, 255]));
+            }
+        }
+        let original = img.clone();
+
+        let region = CropRect {
+            left: 4,
+            top: 4,
+            right: 12,
+            bottom: 12,
+        };
+        apply_mosaic(&mut img, region, 4);
+
+        // Inside 4x4 block [4..8, 4..8]: all pixels must equal the block average (120)
+        for y in 4..8 {
+            for x in 4..8 {
+                assert_eq!(*img.get_pixel(x, y), Rgba([120, 120, 120, 255]));
+            }
+        }
+
+        // Outside the selected region: pixels must remain completely untouched
+        for y in 0..20 {
+            for x in 0..20 {
+                if x < 4 || x >= 12 || y < 4 || y >= 12 {
+                    assert_eq!(img.get_pixel(x, y), original.get_pixel(x, y));
+                }
+            }
+        }
     }
 }
