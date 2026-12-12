@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Color32, CornerRadius, FontFamily, FontId, Margin, Response, RichText, Shadow, Stroke,
-    TextStyle, Vec2,
+    self, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Margin, Pos2, Rect, Response,
+    RichText, Sense, Shadow, Stroke, StrokeKind, TextStyle, Vec2,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,4 +236,183 @@ pub fn m3_chip(ui: &mut egui::Ui, bg: Color32, fg: Color32, text: &str) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).color(fg).size(13.0));
         });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureIcon {
+    Fullscreen,
+    Window,
+    Region,
+    Scroll,
+    Repeat,
+}
+
+/// Material 3 Navigation Rail / Drawer pill item.
+pub fn m3_nav_item(
+    ui: &mut egui::Ui,
+    p: &MaterialPalette,
+    label: &str,
+    selected: bool,
+) -> Response {
+    let fill = if selected {
+        p.primary_container
+    } else {
+        Color32::TRANSPARENT
+    };
+    let text_color = if selected {
+        p.on_primary_container
+    } else {
+        p.on_surface
+    };
+
+    let btn = egui::Button::new(RichText::new(label).size(14.5).strong().color(text_color))
+        .fill(fill)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(16))
+        .min_size(Vec2::new(ui.available_width(), 40.0));
+    ui.add(btn)
+}
+
+/// PicPick-inspired Material 3 launcher list item with crisp vector icon badge, title, and subtitle.
+pub fn m3_launcher_item(
+    ui: &mut egui::Ui,
+    p: &MaterialPalette,
+    icon: CaptureIcon,
+    title: &str,
+    subtitle: &str,
+    enabled: bool,
+) -> Response {
+    let desired_w = ui.available_width().max(260.0);
+    let desired_size = Vec2::new(desired_w, 64.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(desired_size, sense);
+
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && response.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+
+        let bg = if hovered {
+            p.secondary_container
+        } else {
+            p.surface_container
+        };
+        let border = if hovered { p.primary } else { p.outline };
+
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(14), bg);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(14),
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+
+        // Icon container badge (42x42)
+        let badge_rect = Rect::from_center_size(
+            Pos2::new(rect.min.x + 34.0, rect.center().y),
+            Vec2::splat(42.0),
+        );
+        painter.rect_filled(badge_rect, CornerRadius::same(12), p.primary_container);
+        draw_capture_vector_icon(painter, badge_rect, icon, p.on_primary_container, p.primary);
+
+        // Title & Subtitle
+        let text_x = rect.min.x + 68.0;
+        painter.text(
+            Pos2::new(text_x, rect.center().y - 9.0),
+            egui::Align2::LEFT_CENTER,
+            title,
+            FontId::new(15.0, FontFamily::Proportional),
+            if enabled {
+                p.on_surface
+            } else {
+                p.on_surface_variant
+            },
+        );
+        painter.text(
+            Pos2::new(text_x, rect.center().y + 11.0),
+            egui::Align2::LEFT_CENTER,
+            subtitle,
+            FontId::new(12.5, FontFamily::Proportional),
+            p.on_surface_variant,
+        );
+    }
+
+    response
+}
+
+fn draw_capture_vector_icon(
+    painter: &egui::Painter,
+    badge: Rect,
+    icon: CaptureIcon,
+    fg: Color32,
+    accent: Color32,
+) {
+    let c = badge.center();
+    let stroke = Stroke::new(2.0_f32, fg);
+    let accent_stroke = Stroke::new(2.2_f32, accent);
+
+    match icon {
+        CaptureIcon::Fullscreen => {
+            let screen = Rect::from_center_size(Pos2::new(c.x, c.y - 2.0), Vec2::new(22.0, 15.0));
+            painter.rect_filled(screen, CornerRadius::same(2), accent);
+            painter.rect_stroke(screen, CornerRadius::same(2), stroke, StrokeKind::Outside);
+            painter.line_segment(
+                [Pos2::new(c.x - 5.0, c.y + 9.0), Pos2::new(c.x + 5.0, c.y + 9.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x, c.y + 6.0), Pos2::new(c.x, c.y + 9.0)],
+                stroke,
+            );
+        }
+        CaptureIcon::Window => {
+            let win = Rect::from_center_size(c, Vec2::new(22.0, 18.0));
+            painter.rect_stroke(win, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            let bar = Rect::from_min_max(win.min, Pos2::new(win.max.x, win.min.y + 5.5));
+            painter.rect_filled(bar, CornerRadius::same(2), accent);
+        }
+        CaptureIcon::Region => {
+            let r = Rect::from_center_size(c, Vec2::new(20.0, 16.0));
+            // Corner brackets
+            let arm = 5.0;
+            painter.line_segment([r.left_top(), Pos2::new(r.min.x + arm, r.min.y)], stroke);
+            painter.line_segment([r.left_top(), Pos2::new(r.min.x, r.min.y + arm)], stroke);
+            painter.line_segment([r.right_top(), Pos2::new(r.max.x - arm, r.min.y)], stroke);
+            painter.line_segment([r.right_top(), Pos2::new(r.max.x, r.min.y + arm)], stroke);
+            painter.line_segment([r.left_bottom(), Pos2::new(r.min.x + arm, r.max.y)], stroke);
+            painter.line_segment([r.left_bottom(), Pos2::new(r.min.x, r.max.y - arm)], stroke);
+            // Plus sign at bottom-right
+            let px = r.max.x - 2.0;
+            let py = r.max.y - 2.0;
+            painter.line_segment([Pos2::new(px - 3.5, py), Pos2::new(px + 3.5, py)], accent_stroke);
+            painter.line_segment([Pos2::new(px, py - 3.5), Pos2::new(px, py + 3.5)], accent_stroke);
+        }
+        CaptureIcon::Scroll => {
+            let box_r = Rect::from_center_size(c, Vec2::new(20.0, 20.0));
+            painter.rect_stroke(box_r, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 5.0)],
+                accent_stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - 4.5, c.y + 1.0), Pos2::new(c.x, c.y + 5.5)],
+                accent_stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + 4.5, c.y + 1.0), Pos2::new(c.x, c.y + 5.5)],
+                accent_stroke,
+            );
+        }
+        CaptureIcon::Repeat => {
+            let r = Rect::from_center_size(c, Vec2::new(20.0, 16.0));
+            painter.rect_stroke(r, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            painter.circle_stroke(c, 4.5, accent_stroke);
+        }
+    }
 }

@@ -3,8 +3,11 @@ use std::ptr::null_mut;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use image::RgbaImage;
-use windows_sys::Win32::Foundation::{HWND, POINT};
+use image::{imageops, RgbaImage};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     InvalidateRect, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
@@ -18,14 +21,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEINPUT, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetAncestor, GetSystemMetrics, SetCursorPos, SetForegroundWindow, SetWindowPos,
-    ShowWindow, WindowFromPoint, GA_ROOT, HWND_NOTOPMOST, HWND_TOPMOST, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WHEEL_DELTA,
+    EnumWindows, FindWindowW, GetAncestor, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, SetCursorPos,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
+    HWND_NOTOPMOST, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    WHEEL_DELTA, WS_EX_TOOLWINDOW,
 };
 
 use crate::stitch::{StitchStep, Stitcher};
-use crate::types::{CaptureOutcome, CaptureRect, CaptureSettings, StopReason};
+use crate::types::{CaptureOutcome, CaptureRect, CaptureSettings, StopReason, WindowCandidate};
 
 /// Enables Per-Monitor v2 DPI awareness so physical pixel coordinates match GDI capture.
 pub fn enable_dpi_awareness() {
@@ -100,6 +105,115 @@ pub fn virtual_screen_rect() -> CaptureRect {
             height,
         }
     }
+}
+
+/// Crops `target` out of a full virtual-screen `screenshot`.
+pub fn crop_from_virtual_screenshot(
+    screenshot: &RgbaImage,
+    virt: CaptureRect,
+    target: CaptureRect,
+) -> RgbaImage {
+    let (sw, sh) = screenshot.dimensions();
+    if sw == 0 || sh == 0 {
+        return RgbaImage::new(1, 1);
+    }
+
+    let rel_x = target.x.saturating_sub(virt.x).clamp(0, sw as i32 - 1) as u32;
+    let rel_y = target.y.saturating_sub(virt.y).clamp(0, sh as i32 - 1) as u32;
+    let cw = target.width.min(sw.saturating_sub(rel_x)).max(1);
+    let ch = target.height.min(sh.saturating_sub(rel_y)).max(1);
+    imageops::crop_imm(screenshot, rel_x, rel_y, cw, ch).to_image()
+}
+
+struct EnumContext {
+    virt: CaptureRect,
+    out: Vec<WindowCandidate>,
+}
+
+/// Enumerates visible top-level windows ordered front-to-back in Z-order.
+pub fn enumerate_visible_windows(virt: CaptureRect) -> Vec<WindowCandidate> {
+    let mut ctx = EnumContext {
+        virt,
+        out: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(
+            Some(enum_window_proc),
+            &mut ctx as *mut EnumContext as LPARAM,
+        );
+    }
+    ctx.out
+}
+
+unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let ctx = &mut *(lparam as *mut EnumContext);
+
+    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        return 1;
+    }
+
+    // Skip cloaked UWP / background desktop windows.
+    let mut cloaked: u32 = 0;
+    let cloak_res = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED as u32,
+        &mut cloaked as *mut u32 as *mut _,
+        size_of::<u32>() as u32,
+    );
+    if cloak_res == 0 && cloaked != 0 {
+        return 1;
+    }
+
+    let title_len = GetWindowTextLengthW(hwnd);
+    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex_style & WS_EX_TOOLWINDOW) != 0 && title_len == 0 {
+        return 1;
+    }
+
+    let mut rect: RECT = std::mem::zeroed();
+    let dwm_res = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+        &mut rect as *mut RECT as *mut _,
+        size_of::<RECT>() as u32,
+    );
+    if dwm_res != 0 && GetWindowRect(hwnd, &mut rect) == 0 {
+        return 1;
+    }
+
+    let vx1 = ctx.virt.x;
+    let vy1 = ctx.virt.y;
+    let vx2 = ctx.virt.x.saturating_add(ctx.virt.width as i32);
+    let vy2 = ctx.virt.y.saturating_add(ctx.virt.height as i32);
+
+    let left = rect.left.max(vx1);
+    let top = rect.top.max(vy1);
+    let right = rect.right.min(vx2);
+    let bottom = rect.bottom.min(vy2);
+
+    if right - left < 30 || bottom - top < 30 {
+        return 1;
+    }
+
+    let title = if title_len > 0 {
+        let mut buf = vec![0u16; (title_len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+    } else {
+        "창".to_string()
+    };
+
+    ctx.out.push(WindowCandidate {
+        rect: CaptureRect {
+            x: left,
+            y: top,
+            width: (right - left) as u32,
+            height: (bottom - top) as u32,
+        },
+        title,
+    });
+
+    1
 }
 
 /// Captures a screen rectangle into an `RgbaImage` using Win32 GDI `BitBlt`.

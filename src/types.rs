@@ -32,6 +32,28 @@ impl CaptureRect {
     pub fn is_valid(&self) -> bool {
         self.width >= 20 && self.height >= 20
     }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        let right = self.x.saturating_add(self.width as i32);
+        let bottom = self.y.saturating_add(self.height as i32);
+        x >= self.x && x < right && y >= self.y && y < bottom
+    }
+}
+
+/// A visible top-level window candidate ordered front-to-back in Z-order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowCandidate {
+    pub rect: CaptureRect,
+    pub title: String,
+}
+
+/// Returns the index of the topmost window candidate containing `(x, y)`.
+pub fn hit_test_window_candidates(
+    candidates: &[WindowCandidate],
+    x: i32,
+    y: i32,
+) -> Option<usize> {
+    candidates.iter().position(|c| c.rect.contains(x, y))
 }
 
 /// Pixel-space crop rectangle `[left..right, top..bottom]` on an image.
@@ -168,12 +190,13 @@ impl Default for CaptureSettings {
     }
 }
 
-/// Why a scroll capture session terminated.
+/// Why a capture session terminated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
     UserEsc,
     ReachedBottom,
     MaxLimit,
+    SingleCapture(String),
     Error(String),
 }
 
@@ -183,6 +206,7 @@ impl StopReason {
             StopReason::UserEsc => "ESC 키로 스크롤을 종료했습니다.".to_string(),
             StopReason::ReachedBottom => "페이지 끝에 도달하여 자동 종료되었습니다.".to_string(),
             StopReason::MaxLimit => "최대 프레임/높이 제한에 도달하여 종료되었습니다.".to_string(),
+            StopReason::SingleCapture(msg) => msg.clone(),
             StopReason::Error(msg) => format!("캡처 중 오류가 발생했습니다: {msg}"),
         }
     }
@@ -260,5 +284,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn window_hit_test_respects_z_order() {
+        let candidates = vec![
+            WindowCandidate {
+                rect: CaptureRect {
+                    x: 100,
+                    y: 100,
+                    width: 200,
+                    height: 150,
+                },
+                title: "Front".to_string(),
+            },
+            WindowCandidate {
+                rect: CaptureRect {
+                    x: 50,
+                    y: 50,
+                    width: 400,
+                    height: 300,
+                },
+                title: "Back".to_string(),
+            },
+        ];
+
+        assert_eq!(hit_test_window_candidates(&candidates, 150, 150), Some(0));
+        assert_eq!(hit_test_window_candidates(&candidates, 60, 60), Some(1));
+        assert_eq!(hit_test_window_candidates(&candidates, 10, 10), None);
     }
 }

@@ -5,20 +5,36 @@ use std::time::Duration;
 use eframe::egui::{
     self, ColorImage, RichText, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
+use rfd::FileDialog;
 
 use crate::capture;
 use crate::editor::{CropEditor, EditorAction};
 use crate::hud::CaptureHud;
 use crate::overlay;
 use crate::theme::{
-    self, m3_card, m3_chip, m3_filled_button, m3_outlined_button, m3_tonal_button,
+    self, m3_card, m3_chip, m3_launcher_item, m3_nav_item, m3_outlined_button, CaptureIcon,
     MaterialPalette, ThemeMode,
 };
-use crate::types::{CaptureOutcome, CaptureRect, CaptureSettings};
+use crate::types::{CaptureOutcome, CaptureRect, CaptureSettings, StopReason};
 
 enum Screen {
     Home,
     Editor(CropEditor),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HomeTab {
+    Launcher,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Fullscreen,
+    Window,
+    Region,
+    ScrollSelect,
+    ScrollRepeat,
 }
 
 enum WorkerEvent {
@@ -29,6 +45,7 @@ enum WorkerEvent {
 
 pub struct ScrollCaptureApp {
     screen: Screen,
+    home_tab: HomeTab,
     region: CaptureRect,
     settings: CaptureSettings,
     auto_stop_enabled: bool,
@@ -45,11 +62,13 @@ impl Default for ScrollCaptureApp {
         let mode = ThemeMode::Light;
         Self {
             screen: Screen::Home,
+            home_tab: HomeTab::Launcher,
             region: CaptureRect::default(),
             settings: CaptureSettings::default(),
             auto_stop_enabled: true,
             busy: false,
-            status_line: "캡처할 영역을 지정한 뒤 시작 버튼을 눌러주세요.".to_string(),
+            status_line: "원하는 캡처 모드를 선택하면 완료 후 크롭·모자이크 편집기로 이동합니다."
+                .to_string(),
             worker_rx: None,
             theme_mode: mode,
             palette: MaterialPalette::for_mode(mode),
@@ -74,20 +93,54 @@ impl ScrollCaptureApp {
         }
     }
 
-    fn start_capture_flow(&mut self, ctx: &egui::Context, ask_region: bool) {
+    fn open_image_file(&mut self, ctx: &egui::Context) {
         if self.busy {
             return;
         }
-        if !ask_region && !self.region.is_valid() {
-            self.status_line = "캡처 영역의 가로·세로는 최소 20px 이상이어야 합니다.".to_string();
+        let Some(path) = FileDialog::new()
+            .add_filter("이미지 파일", &["png", "jpg", "jpeg"])
+            .pick_file()
+        else {
+            return;
+        };
+
+        match image::open(&path) {
+            Ok(dyn_img) => {
+                let rgba = dyn_img.to_rgba8();
+                let outcome = CaptureOutcome {
+                    image: rgba,
+                    frame_count: 1,
+                    stopped_reason: StopReason::SingleCapture(format!(
+                        "이미지 열기 완료: {}",
+                        path.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("image")
+                    )),
+                };
+                self.screen = Screen::Editor(CropEditor::from_outcome(ctx, outcome));
+            }
+            Err(err) => {
+                self.status_line = format!("이미지를 열지 못했습니다: {err}");
+            }
+        }
+    }
+
+    fn start_capture_flow(&mut self, ctx: &egui::Context, mode: CaptureMode) {
+        if self.busy {
+            return;
+        }
+        if mode == CaptureMode::ScrollRepeat && !self.region.is_valid() {
+            self.status_line = "저장된 캡처 영역의 가로·세로는 최소 20px 이상이어야 합니다.".to_string();
             return;
         }
 
         self.busy = true;
-        self.status_line = if ask_region {
-            "영역 선택 오버레이를 여는 중...".to_string()
-        } else {
-            "지정된 범위로 스크롤 캡처를 시작합니다...".to_string()
+        self.status_line = match mode {
+            CaptureMode::Fullscreen => "전체화면 캡처 중...".to_string(),
+            CaptureMode::Window => "캡처할 창을 선택해 주세요 (ESC: 취소)...".to_string(),
+            CaptureMode::Region => "캡처할 영역을 드래그해 주세요 (ESC: 취소)...".to_string(),
+            CaptureMode::ScrollSelect => "스크롤 영역 선택 오버레이를 여는 중...".to_string(),
+            CaptureMode::ScrollRepeat => "지정된 범위로 스크롤 캡처를 시작합니다...".to_string(),
         };
 
         let mut settings = self.settings;
@@ -111,34 +164,86 @@ impl ScrollCaptureApp {
             // Wait briefly for Windows DWM to finish hiding the app window.
             thread::sleep(Duration::from_millis(220));
 
-            let chosen = if ask_region {
-                match overlay::select_region() {
-                    Some(rect) => {
-                        let _ = tx.send(WorkerEvent::RegionSelected(rect));
-                        rect
-                    }
-                    None => {
-                        let _ = tx.send(WorkerEvent::Cancelled);
-                        if main_hwnd != 0 {
-                            capture::restore_and_focus_window(main_hwnd);
-                        }
-                        ctx_clone.request_repaint();
-                        thread::sleep(Duration::from_millis(30));
-                        ctx_clone.request_repaint();
-                        return;
+            let event = match mode {
+                CaptureMode::Fullscreen => {
+                    let virt = capture::virtual_screen_rect();
+                    match capture::capture_rect(virt) {
+                        Ok(image) => WorkerEvent::Completed(CaptureOutcome {
+                            image,
+                            frame_count: 1,
+                            stopped_reason: StopReason::SingleCapture(
+                                "전체화면 캡처 완료".to_string(),
+                            ),
+                        }),
+                        Err(err) => WorkerEvent::Completed(CaptureOutcome {
+                            image: image::RgbaImage::new(1, 1),
+                            frame_count: 0,
+                            stopped_reason: StopReason::Error(err),
+                        }),
                     }
                 }
-            } else {
-                preset_region
+                CaptureMode::Window => {
+                    let virt = capture::virtual_screen_rect();
+                    let candidates = capture::enumerate_visible_windows(virt);
+                    match overlay::select_window(candidates) {
+                        Some((rect, title, image)) => {
+                            let _ = tx.send(WorkerEvent::RegionSelected(rect));
+                            WorkerEvent::Completed(CaptureOutcome {
+                                image,
+                                frame_count: 1,
+                                stopped_reason: StopReason::SingleCapture(format!(
+                                    "윈도우 캡처 완료: {title}"
+                                )),
+                            })
+                        }
+                        None => WorkerEvent::Cancelled,
+                    }
+                }
+                CaptureMode::Region => match overlay::select_region_image() {
+                    Some((rect, image)) => {
+                        let _ = tx.send(WorkerEvent::RegionSelected(rect));
+                        WorkerEvent::Completed(CaptureOutcome {
+                            image,
+                            frame_count: 1,
+                            stopped_reason: StopReason::SingleCapture(
+                                "영역 지정 캡처 완료".to_string(),
+                            ),
+                        })
+                    }
+                    None => WorkerEvent::Cancelled,
+                },
+                CaptureMode::ScrollSelect | CaptureMode::ScrollRepeat => {
+                    let chosen = if mode == CaptureMode::ScrollSelect {
+                        match overlay::select_region() {
+                            Some(rect) => {
+                                let _ = tx.send(WorkerEvent::RegionSelected(rect));
+                                rect
+                            }
+                            None => {
+                                let _ = tx.send(WorkerEvent::Cancelled);
+                                if main_hwnd != 0 {
+                                    capture::restore_and_focus_window(main_hwnd);
+                                }
+                                ctx_clone.request_repaint();
+                                thread::sleep(Duration::from_millis(30));
+                                ctx_clone.request_repaint();
+                                return;
+                            }
+                        }
+                    } else {
+                        preset_region
+                    };
+
+                    let hud = CaptureHud::spawn();
+                    let outcome = capture::run_scroll_capture(chosen, settings, |frames, height| {
+                        hud.update(frames, height);
+                    });
+                    hud.close();
+                    WorkerEvent::Completed(outcome)
+                }
             };
 
-            let hud = CaptureHud::spawn();
-            let outcome = capture::run_scroll_capture(chosen, settings, |frames, height| {
-                hud.update(frames, height);
-            });
-            hud.close();
-
-            let _ = tx.send(WorkerEvent::Completed(outcome));
+            let _ = tx.send(event);
             if main_hwnd != 0 {
                 capture::restore_and_focus_window(main_hwnd);
             }
@@ -179,7 +284,7 @@ impl ScrollCaptureApp {
             ctx.request_repaint();
 
             if cancelled {
-                self.status_line = "영역 선택이 취소되었습니다.".to_string();
+                self.status_line = "캡처가 취소되었습니다.".to_string();
             } else if let Some(outcome) = completed_outcome {
                 if outcome.frame_count == 0 {
                     self.status_line = outcome.stopped_reason.label_ko();
@@ -194,36 +299,281 @@ impl ScrollCaptureApp {
         }
     }
 
-    fn render_top_app_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+    fn render_sidebar(&mut self, ctx: &egui::Context) {
         let p = self.palette;
-        m3_card(ui, &p, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(tex) = &self.app_icon_tex {
-                    ui.image((tex.id(), Vec2::splat(36.0)));
-                    ui.add_space(4.0);
-                }
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Win Scroll Capture")
-                            .size(20.0)
-                            .strong()
-                            .color(p.on_surface),
-                    );
-                    ui.label(
-                        RichText::new("어떤 창에서든 스크롤 캡처 · ESC 즉시 종료 · 캡처 후 크롭")
-                            .size(12.5)
-                            .color(p.on_surface_variant),
-                    );
+        egui::SidePanel::left("home_nav_rail")
+            .resizable(false)
+            .exact_width(204.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface_container)
+                    .stroke(egui::Stroke::new(1.0_f32, p.outline))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &self.app_icon_tex {
+                        ui.image((tex.id(), Vec2::splat(34.0)));
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Scroll Capture")
+                                .size(15.5)
+                                .strong()
+                                .color(p.on_surface),
+                        );
+                        ui.label(
+                            RichText::new("화면 캡처 · 크롭 · 모자이크")
+                                .size(11.0)
+                                .color(p.on_surface_variant),
+                        );
+                    });
                 });
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                if m3_nav_item(ui, &p, "홈 (화면 캡처)", self.home_tab == HomeTab::Launcher)
+                    .clicked()
+                {
+                    self.home_tab = HomeTab::Launcher;
+                }
+                ui.add_space(4.0);
+
+                if m3_nav_item(ui, &p, "이미지 파일 열기", false).clicked() {
+                    self.open_image_file(ctx);
+                }
+                ui.add_space(4.0);
+
+                if m3_nav_item(
+                    ui,
+                    &p,
+                    "스크롤 · 범위 설정",
+                    self.home_tab == HomeTab::Settings,
+                )
+                .clicked()
+                {
+                    self.home_tab = HomeTab::Settings;
+                }
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     if m3_outlined_button(ui, &p, self.theme_mode.label_ko()).clicked() {
                         self.theme_mode = self.theme_mode.toggle();
                         self.palette = theme::apply_material_theme(ctx, self.theme_mode);
                     }
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("ESC로 스크롤·오버레이 즉시 종료")
+                            .size(11.5)
+                            .color(p.on_surface_variant),
+                    );
                 });
             });
-        });
+    }
+
+    fn render_launcher(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let p = self.palette;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("원하는 작업을 선택하세요.")
+                        .size(24.0)
+                        .strong()
+                        .color(p.on_surface),
+                );
+                ui.add_space(14.0);
+
+                ui.label(
+                    RichText::new("화면 캡처 도구")
+                        .size(16.0)
+                        .strong()
+                        .color(p.primary),
+                );
+                ui.add_space(8.0);
+
+                if m3_launcher_item(
+                    ui,
+                    &p,
+                    CaptureIcon::Fullscreen,
+                    "전체화면 캡처하기",
+                    "현재 모니터 화면 전체를 즉시 캡처하여 크롭·모자이크 편집기로 엽니다.",
+                    !self.busy,
+                )
+                .clicked()
+                {
+                    self.start_capture_flow(ctx, CaptureMode::Fullscreen);
+                }
+                ui.add_space(8.0);
+
+                if m3_launcher_item(
+                    ui,
+                    &p,
+                    CaptureIcon::Window,
+                    "윈도우 캡처",
+                    "마우스를 올린 창을 자동 인식해 하이라이트하고 클릭으로 깔끔하게 캡처합니다.",
+                    !self.busy,
+                )
+                .clicked()
+                {
+                    self.start_capture_flow(ctx, CaptureMode::Window);
+                }
+                ui.add_space(8.0);
+
+                if m3_launcher_item(
+                    ui,
+                    &p,
+                    CaptureIcon::Region,
+                    "영역을 지정하여 캡처",
+                    "드래그로 원하는 가로·세로 사각 영역만 즉시 캡처합니다.",
+                    !self.busy,
+                )
+                .clicked()
+                {
+                    self.start_capture_flow(ctx, CaptureMode::Region);
+                }
+                ui.add_space(8.0);
+
+                if m3_launcher_item(
+                    ui,
+                    &p,
+                    CaptureIcon::Scroll,
+                    "자동 스크롤 캡처",
+                    "가로·세로 범위를 지정해 자동 스크롤하며 이어붙입니다 (진행 중 ESC로 종료).",
+                    !self.busy,
+                )
+                .clicked()
+                {
+                    self.start_capture_flow(ctx, CaptureMode::ScrollSelect);
+                }
+                ui.add_space(8.0);
+
+                let repeat_sub = format!(
+                    "저장된 범위 ({}, {} / {}×{} px)로 바로 스크롤 캡처를 반복합니다.",
+                    self.region.x, self.region.y, self.region.width, self.region.height
+                );
+                if m3_launcher_item(
+                    ui,
+                    &p,
+                    CaptureIcon::Repeat,
+                    "마지막 범위로 스크롤 캡처",
+                    &repeat_sub,
+                    !self.busy,
+                )
+                .clicked()
+                {
+                    self.start_capture_flow(ctx, CaptureMode::ScrollRepeat);
+                }
+
+                ui.add_space(14.0);
+                m3_chip(
+                    ui,
+                    p.success_bg,
+                    p.success_fg,
+                    &format!("상태: {}", self.status_line),
+                );
+            });
+    }
+
+    fn render_settings(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("스크롤 · 범위 설정")
+                        .size(22.0)
+                        .strong()
+                        .color(p.on_surface),
+                );
+                ui.add_space(12.0);
+
+                m3_card(ui, &p, |ui| {
+                    ui.label(
+                        RichText::new("저장된 캡처 범위 (화면 물리 픽셀)")
+                            .size(16.0)
+                            .strong()
+                            .color(p.on_surface),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "드래그로 선택한 영역이 자동 저장되며, [마지막 범위로 스크롤 캡처]에서 사용됩니다.",
+                        )
+                        .size(12.5)
+                        .color(p.on_surface_variant),
+                    );
+                    ui.add_space(8.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("시작 X");
+                        ui.add(egui::DragValue::new(&mut self.region.x).range(-8000..=8000));
+                        ui.add_space(10.0);
+
+                        ui.label("시작 Y");
+                        ui.add(egui::DragValue::new(&mut self.region.y).range(-8000..=8000));
+                        ui.add_space(10.0);
+
+                        ui.label("가로 너비(W)");
+                        ui.add(egui::DragValue::new(&mut self.region.width).range(20..=8000));
+                        ui.add_space(10.0);
+
+                        ui.label("세로 높이(H)");
+                        ui.add(egui::DragValue::new(&mut self.region.height).range(20..=8000));
+                    });
+                });
+
+                ui.add_space(12.0);
+
+                m3_card(ui, &p, |ui| {
+                    ui.label(
+                        RichText::new("자동 스크롤 동작 설정")
+                            .size(16.0)
+                            .strong()
+                            .color(p.on_surface),
+                    );
+                    ui.add_space(8.0);
+
+                    egui::Grid::new("scroll_settings_grid")
+                        .num_columns(2)
+                        .spacing([22.0, 10.0])
+                        .show(ui, |ui| {
+                            ui.label("1회 스크롤 양 (휠 노치)");
+                            ui.add(
+                                egui::Slider::new(&mut self.settings.scroll_notches, 1..=12)
+                                    .text("노치"),
+                            );
+                            ui.end_row();
+
+                            ui.label("스크롤 후 대기 시간");
+                            ui.add(
+                                egui::Slider::new(&mut self.settings.scroll_delay_ms, 100..=1500)
+                                    .text("ms"),
+                            );
+                            ui.end_row();
+
+                            ui.label("최대 프레임 수");
+                            ui.add(
+                                egui::Slider::new(&mut self.settings.max_frames, 5..=300)
+                                    .text("프레임"),
+                            );
+                            ui.end_row();
+
+                            ui.label("최대 이미지 높이");
+                            ui.add(
+                                egui::Slider::new(&mut self.settings.max_height, 2000..=60000)
+                                    .text("px"),
+                            );
+                            ui.end_row();
+                        });
+
+                    ui.add_space(8.0);
+                    ui.checkbox(
+                        &mut self.auto_stop_enabled,
+                        "페이지 바닥(변화 없음) 감지 시 자동 종료",
+                    );
+                });
+            });
     }
 }
 
@@ -234,206 +584,36 @@ impl eframe::App for ScrollCaptureApp {
 
         let p = self.palette;
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(16)))
-            .show(ctx, |ui| {
-                self.render_top_app_bar(ctx, ui);
-                ui.add_space(12.0);
-
-                match &mut self.screen {
-                    Screen::Home => {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                // Primary action card
-                                m3_card(ui, &p, |ui| {
-                                    ui.label(
-                                        RichText::new("캡처 시작")
-                                            .size(16.0)
-                                            .strong()
-                                            .color(p.on_surface),
-                                    );
-                                    ui.add_space(6.0);
-
-                                    ui.horizontal_wrapped(|ui| {
-                                        if m3_filled_button(
-                                            ui,
-                                            &p,
-                                            "영역 선택 후 스크롤 캡처 시작",
-                                            Vec2::new(250.0, 44.0),
-                                            !self.busy,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.start_capture_flow(ctx, true);
-                                        }
-
-                                        if m3_tonal_button(
-                                            ui,
-                                            &p,
-                                            "지정된 범위로 바로 캡처",
-                                            Vec2::new(205.0, 44.0),
-                                            !self.busy,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.start_capture_flow(ctx, false);
-                                        }
-                                    });
-
-                                    ui.add_space(8.0);
-                                    m3_chip(
-                                        ui,
-                                        p.info_bg,
-                                        p.info_fg,
-                                        "팁: 스크롤 캡처 중 언제든지 ESC 키를 누르면 즉시 멈추고 크롭 편집기가 열립니다.",
-                                    );
-                                });
-
-                                ui.add_space(12.0);
-
-                                // Capture range card (horizontal width & coordinates)
-                                m3_card(ui, &p, |ui| {
-                                    ui.label(
-                                        RichText::new("캡처 범위 (화면 물리 픽셀)")
-                                            .size(16.0)
-                                            .strong()
-                                            .color(p.on_surface),
-                                    );
-                                    ui.label(
-                                        RichText::new(
-                                            "드래그로 선택한 범위가 저장되며, 가로 너비(W)와 좌표를 직접 조정해 반복 캡처할 수 있습니다.",
-                                        )
-                                        .size(12.5)
-                                        .color(p.on_surface_variant),
-                                    );
-                                    ui.add_space(8.0);
-
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label("시작 X");
-                                        ui.add(
-                                            egui::DragValue::new(&mut self.region.x)
-                                                .range(-8000..=8000),
-                                        );
-                                        ui.add_space(10.0);
-
-                                        ui.label("시작 Y");
-                                        ui.add(
-                                            egui::DragValue::new(&mut self.region.y)
-                                                .range(-8000..=8000),
-                                        );
-                                        ui.add_space(10.0);
-
-                                        ui.label("가로 너비(W)");
-                                        ui.add(
-                                            egui::DragValue::new(&mut self.region.width)
-                                                .range(20..=8000),
-                                        );
-                                        ui.add_space(10.0);
-
-                                        ui.label("세로 높이(H)");
-                                        ui.add(
-                                            egui::DragValue::new(&mut self.region.height)
-                                                .range(20..=8000),
-                                        );
-                                    });
-                                });
-
-                                ui.add_space(12.0);
-
-                                // Scroll settings card
-                                m3_card(ui, &p, |ui| {
-                                    ui.label(
-                                        RichText::new("스크롤 동작 설정")
-                                            .size(16.0)
-                                            .strong()
-                                            .color(p.on_surface),
-                                    );
-                                    ui.add_space(8.0);
-
-                                    egui::Grid::new("scroll_settings_grid")
-                                        .num_columns(2)
-                                        .spacing([22.0, 10.0])
-                                        .show(ui, |ui| {
-                                            ui.label("1회 스크롤 양 (휠 노치)");
-                                            ui.add(
-                                                egui::Slider::new(
-                                                    &mut self.settings.scroll_notches,
-                                                    1..=12,
-                                                )
-                                                .text("노치"),
-                                            );
-                                            ui.end_row();
-
-                                            ui.label("스크롤 후 대기 시간");
-                                            ui.add(
-                                                egui::Slider::new(
-                                                    &mut self.settings.scroll_delay_ms,
-                                                    100..=1500,
-                                                )
-                                                .text("ms"),
-                                            );
-                                            ui.end_row();
-
-                                            ui.label("최대 프레임 수");
-                                            ui.add(
-                                                egui::Slider::new(
-                                                    &mut self.settings.max_frames,
-                                                    5..=300,
-                                                )
-                                                .text("프레임"),
-                                            );
-                                            ui.end_row();
-
-                                            ui.label("최대 이미지 높이");
-                                            ui.add(
-                                                egui::Slider::new(
-                                                    &mut self.settings.max_height,
-                                                    2000..=60000,
-                                                )
-                                                .text("px"),
-                                            );
-                                            ui.end_row();
-                                        });
-
-                                    ui.add_space(8.0);
-                                    ui.checkbox(
-                                        &mut self.auto_stop_enabled,
-                                        "페이지 바닥(변화 없음) 감지 시 자동 종료",
-                                    );
-                                });
-
-                                ui.add_space(12.0);
-
-                                // Usage guide & status card
-                                m3_card(ui, &p, |ui| {
-                                    ui.label(
-                                        RichText::new("사용 안내")
-                                            .size(16.0)
-                                            .strong()
-                                            .color(p.on_surface),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label("1. 캡처할 창(브라우저, PDF, 메신저, 탐색기 등)을 화면에 띄워둡니다.");
-                                    ui.label("2. [영역 선택 후 스크롤 캡처 시작]을 눌러 마우스 드래그로 가로·세로 범위를 지정합니다.");
-                                    ui.label("3. 원하는 위치까지 스크롤되면 ESC 키를 눌러 즉시 종료합니다.");
-                                    ui.label("4. 크롭 편집기에서 8방향 핸들로 자른 뒤 클립보드 복사 또는 PNG/JPG로 저장합니다.");
-                                    ui.add_space(8.0);
-                                    m3_chip(
-                                        ui,
-                                        p.success_bg,
-                                        p.success_fg,
-                                        &format!("상태: {}", self.status_line),
-                                    );
-                                });
-                            });
-                    }
-                    Screen::Editor(editor) => {
+        match &mut self.screen {
+            Screen::Home => {
+                self.render_sidebar(ctx);
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::central_panel(&ctx.style())
+                            .inner_margin(egui::Margin::same(22)),
+                    )
+                    .show(ctx, |ui| match self.home_tab {
+                        HomeTab::Launcher => self.render_launcher(ctx, ui),
+                        HomeTab::Settings => self.render_settings(ui),
+                    });
+            }
+            Screen::Editor(editor) => {
+                let mut back_to_home = false;
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::central_panel(&ctx.style())
+                            .inner_margin(egui::Margin::same(14)),
+                    )
+                    .show(ctx, |ui| {
                         if let EditorAction::BackToHome = editor.ui(ctx, ui, &p) {
-                            self.screen = Screen::Home;
+                            back_to_home = true;
                         }
-                    }
+                    });
+                if back_to_home {
+                    self.screen = Screen::Home;
+                    self.home_tab = HomeTab::Launcher;
                 }
-            });
+            }
+        }
     }
 }
