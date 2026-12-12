@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows Portable EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Add MSYS2 MinGW-w64 to PATH
+        shell: pwsh
+        run: |
+          "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Rust GNU toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+
+      - name: Run unit tests
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test
+
+      - name: Build release binary
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/release/win-capture-tool.exe
+          name: Win Capture Tool ${{ github.ref_name }}
+          body: |
+            ## Win Capture Tool (Rust) ${{ github.ref_name }}
+
+            **순수 Rust + Win32 API 기반의 압도적으로 빠른 Windows 단독 실행 캡처 툴**
+
+            ### 주요 특징
+            - **초고속 네이티브 실행**: 무거운 런타임 없이 약 8MB 단일 `.exe` 파일로 즉시 실행
+            - **전체화면 캡처**: 멀티 모니터 자동 감지로 `현재 모니터` / `모든 모니터` 선택 지원
+            - **윈도우 캡처**: Z-순서 자동 감지 및 호버 하이라이트 후 클릭 캡처
+            - **영역 지정 캡처**: 드래그로 가로·세로 영역 즉시 캡처
+            - **자동 스크롤 캡처**: 어떤 창에서든 스크롤 캡처 (`ESC` 즉시 종료, 마지막 범위 반복 지원)
+            - **크롭 · 모자이크 편집기**: 8방향 크롭, 드래그 영역 모자이크(`Ctrl+Z` 실행 취소), 클립보드 복사, PNG/JPG 저장
+            - **Material Design 3 UI**: 라이트 / 다크 모드 전환 및 커스텀 아이콘 임베드
